@@ -121,11 +121,12 @@ const float FAULT_LEVEL              = 0.15;
 const unsigned long HOLD_SHOW_MS  = 3000;
 const unsigned long HOLD_RESET_MS = 10000;
 const unsigned long DOUBLE_MS     = 400;
+const unsigned long PRESS_LOCKOUT_MS = 1200;  // after a press counts, ignore further presses this long (switch chatter)
 
 const unsigned long NET_STALL_MS  = 240000UL;
 const int RESTART_HOUR            = 4;
 
-const char* BUILD_TAG = "s5-r11";   // shown in the boot log and /status so you can tell which build is running
+const char* BUILD_TAG = "s5-r12";   // shown in the boot log and /status so you can tell which build is running
 const bool NIGHTLY_RESTART = false; // heap is stable, so the 4 AM restart is off
 const char* DEFAULT_MSG1 = "She pressed the jar";
 const char* DEFAULT_MSG2 = "She double clicked the jar";
@@ -1057,6 +1058,8 @@ unsigned long firstReleaseAt = 0;
 bool resetFired = false;
 unsigned long heldMs = 0;
 
+unsigned long lockUntil = 0;
+
 ButtonEvent readButton(unsigned long now) {
   bool raw = digitalRead(BUTTON_PIN);
   if (raw != rawLast) {
@@ -1066,7 +1069,7 @@ ButtonEvent readButton(unsigned long now) {
 
   ButtonEvent ev = BTN_NONE;
 
-  if (now - rawChanged > 30) {
+  if (now - rawChanged > 40) {
     bool down = (raw == LOW);
     if (down && !isDown) {
       isDown = true;
@@ -1075,10 +1078,14 @@ ButtonEvent readButton(unsigned long now) {
     } else if (!down && isDown) {
       isDown = false;
       unsigned long held = now - pressStart;
-      if (held < HOLD_SHOW_MS) {
+      if (held < HOLD_SHOW_MS && (long)(now - lockUntil) < 0) {
+        waitingSecond = false;                 // too soon after the last press: switch chatter, ignore
+        logLine("press ignored (within lockout)");
+      } else if (held < HOLD_SHOW_MS) {
         if (waitingSecond && (now - firstReleaseAt) < DOUBLE_MS) {
           waitingSecond = false;
           ev = BTN_DOUBLE;
+          lockUntil = now + PRESS_LOCKOUT_MS;
         } else {
           waitingSecond = true;
           firstReleaseAt = now;
@@ -1101,6 +1108,7 @@ ButtonEvent readButton(unsigned long now) {
       (now - firstReleaseAt) >= DOUBLE_MS) {
     waitingSecond = false;
     ev = BTN_SHORT;
+    lockUntil = now + PRESS_LOCKOUT_MS;
   }
 
   return ev;
