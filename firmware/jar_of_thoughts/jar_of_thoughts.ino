@@ -126,7 +126,7 @@ const unsigned long PRESS_LOCKOUT_MS = 1200;  // after a press counts, ignore fu
 const unsigned long NET_STALL_MS  = 240000UL;
 const int RESTART_HOUR            = 4;
 
-const char* BUILD_TAG = "s5-r12";   // shown in the boot log and /status so you can tell which build is running
+const char* BUILD_TAG = "s5-r13";   // shown in the boot log and /status so you can tell which build is running
 const bool NIGHTLY_RESTART = false; // heap is stable, so the 4 AM restart is off
 const char* DEFAULT_MSG1 = "She pressed the jar";
 const char* DEFAULT_MSG2 = "She double clicked the jar";
@@ -1163,7 +1163,13 @@ void handlePress(unsigned long now, bool second) {
     } else {
       snprintf(buf, sizeof(buf), "%s (after %lu min)", what, mins);
     }
-    queueMessage(buf);
+    static unsigned long lastSawAt = 0;
+    if (lastSawAt != 0 && (now - lastSawAt) < 3000UL) {
+      logLine("duplicate 'saw it' suppressed");   // same pulse acknowledged twice in a few seconds
+    } else {
+      queueMessage(buf);
+    }
+    lastSawAt = now;
     clearPulse();
     fadeFrom = lastLevel;
     state = ST_ACK_FADE;
@@ -1348,6 +1354,15 @@ void loop() {
       uint8_t kind = (ie.type == EVT_PULSE) ? 1 : 2;
       if (kind == 2 && !cfg.dblOn) continue;
       uint32_t rgb = ie.hasColor ? ie.rgb : (kind == 1 ? cfg.pulseRGB : cfg.pulse2RGB);
+      // The same pulse command twice within 3 s (double tap, or Telegram delivering it twice) counts once.
+      static unsigned long lastCmdAt = 0;
+      static uint8_t lastCmdKind = 0;
+      static uint32_t lastCmdRgb = 0;
+      if (lastCmdAt != 0 && (now - lastCmdAt) < 3000UL && kind == lastCmdKind && rgb == lastCmdRgb) {
+        logLine("duplicate pulse command ignored");
+        continue;
+      }
+      lastCmdAt = now; lastCmdKind = kind; lastCmdRgb = rgb;
       savePulse(kind, rgb);   // remember it in case of a reboot
       if (!canGlow()) {
         pendingKind = kind;
