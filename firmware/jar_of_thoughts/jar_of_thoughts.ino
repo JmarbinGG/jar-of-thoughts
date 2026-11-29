@@ -114,6 +114,7 @@ const float BREATH_SECONDS           = 4.0;
 // (pulse timeout is now a setting on her page, see TIMEOUT_MIN below)
 const unsigned long POLL_MS          = 2500;
 const unsigned long FAULT_AFTER_MS   = 120000;   // WiFi down this long -> slow red blink
+const bool          TG_FAULT_LIGHT    = false;   // true = fast red blink when Telegram is silent (disabled: it fired on harmless hiccups)
 const unsigned long FAULT_TG_AFTER_MS = 600000;  // Telegram silent this long -> fast red blink (short hiccups are normal)
 const float FAULT_LEVEL              = 0.15;
 
@@ -124,7 +125,7 @@ const unsigned long DOUBLE_MS     = 400;
 const unsigned long NET_STALL_MS  = 240000UL;
 const int RESTART_HOUR            = 4;
 
-const char* BUILD_TAG = "s5-r9";   // shown in the boot log and /status so you can tell which build is running
+const char* BUILD_TAG = "s5-r10";   // shown in the boot log and /status so you can tell which build is running
 const bool NIGHTLY_RESTART = false; // heap is stable, so the 4 AM restart is off
 const char* DEFAULT_MSG1 = "She pressed the jar";
 const char* DEFAULT_MSG2 = "She double clicked the jar";
@@ -1326,7 +1327,7 @@ void loop() {
   if (!prevDark) {
     bool noWifi = (wifiDownSince != 0) && (now - wifiDownSince > FAULT_AFTER_MS);
     long tgAgeMs = (long)(now - lastTelegramOk);
-    bool noTelegram = wifiUp && (tgAgeMs > (long)FAULT_TG_AFTER_MS);
+    bool noTelegram = TG_FAULT_LIGHT && wifiUp && (tgAgeMs > (long)FAULT_TG_AFTER_MS);
     // Log hiccups so /log shows how often Telegram goes quiet, even when no light is shown.
     static bool tgGapLogged = false;
     if (wifiUp && tgAgeMs > 120000L && !tgGapLogged) {
