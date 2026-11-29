@@ -125,7 +125,7 @@ const unsigned long DOUBLE_MS     = 400;
 const unsigned long NET_STALL_MS  = 240000UL;
 const int RESTART_HOUR            = 4;
 
-const char* BUILD_TAG = "s5-r10";   // shown in the boot log and /status so you can tell which build is running
+const char* BUILD_TAG = "s5-r11";   // shown in the boot log and /status so you can tell which build is running
 const bool NIGHTLY_RESTART = false; // heap is stable, so the 4 AM restart is off
 const char* DEFAULT_MSG1 = "She pressed the jar";
 const char* DEFAULT_MSG2 = "She double clicked the jar";
@@ -197,6 +197,50 @@ volatile bool portalFlag = false;
 volatile unsigned long lastTelegramOk = 0;
 volatile unsigned long netBeat = 0;
 volatile uint32_t netStackFree = 0;   // lowest free bytes ever on the network task stack
+
+// Counters since boot. The network task and the WiFi callback only bump these; the main loop does the logging.
+struct NetStats {
+  volatile uint32_t wifiDisc, wifiConn;          // WiFi drops / (re)connections
+  volatile int      wifiLastReason;              // last disconnect reason code
+  volatile unsigned long wifiLastDiscAt;         // millis() of last drop
+  volatile uint32_t gmOk, gmFail;                // Telegram health checks (getMe)
+  volatile uint32_t gmMaxMs, gmLastMs;           // how long they took
+  volatile uint32_t guCalls, guSlow, guMaxMs;    // Telegram polls, polls slower than 5 s
+  volatile uint32_t rxMsgs, txMsgs, txFail;      // Telegram messages in / out / failed to send
+  volatile int      rssiMin, rssiMax;            // signal range (dBm)
+  volatile long     rssiSum;
+  volatile uint32_t rssiN;
+  volatile uint32_t evSeq;                       // bumped when the network task has something to log
+  const char*       evWhat;
+  volatile uint32_t evMs;
+  volatile uint32_t gaps;                        // Telegram silent > 120 s
+  volatile unsigned long maxGapMs;               // longest Telegram silence
+  volatile uint32_t pulses, presses;             // pulses started here / jar presses
+};
+NetStats st = {};
+uint32_t bootCount = 0;
+
+const char* wifiReasonName(int r) {
+  switch (r) {
+    case 2:   return "auth expired";
+    case 3:   return "auth leave";
+    case 4:   return "assoc expired";
+    case 8:   return "assoc leave";
+    case 15:  return "4-way handshake timeout (wrong password?)";
+    case 200: return "beacon timeout (router out of reach)";
+    case 201: return "network not found";
+    case 202: return "auth failed";
+    case 204: return "handshake timeout";
+    case 205: return "connection failed";
+    default:  return "other";
+  }
+}
+
+void netEvent(const char* what, uint32_t ms) {   // from the network task: ask the main loop to log this
+  st.evWhat = what;
+  st.evMs = ms;
+  st.evSeq++;
+}
 
 const uint32_t CRASH_MAGIC = 0xC0FFEE42;
 RTC_NOINIT_ATTR CrashInfo lastInfo;
@@ -490,6 +534,31 @@ String statusText() {
          "\nBuild: " + BUILD_TAG;
 }
 
+String statsText() {
+  uint32_t up = millis() / 1000;
+  String t = "Stats (since boot)\n";
+  t += "Build: " + String(BUILD_TAG) + ", boot #" + String(bootCount) + ", " + resetName() + "\n";
+  t += "Uptime: " + String(up / 86400) + "d " + String((up % 86400) / 3600) + "h " + String((up % 3600) / 60) + "m\n";
+  t += "\nWiFi\n";
+  t += "Signal now: " + String(WiFi.RSSI()) + " dBm";
+  if (st.rssiN > 0) t += " (min " + String(st.rssiMin) + ", max " + String(st.rssiMax) + ", avg " + String((int)(st.rssiSum / (long)st.rssiN)) + ")";
+  t += "\nChannel: " + String(WiFi.channel()) + "\n";
+  t += "Drops: " + String(st.wifiDisc) + ", connects: " + String(st.wifiConn) + "\n";
+  if (st.wifiDisc > 0) t += "Last drop: " + String((millis() - st.wifiLastDiscAt) / 60000) + " min ago, reason " +
+                            String(st.wifiLastReason) + " (" + wifiReasonName(st.wifiLastReason) + ")\n";
+  t += "\nTelegram\n";
+  t += "Health checks: " + String(st.gmOk) + " ok, " + String(st.gmFail) + " failed (last " + String(st.gmLastMs) + " ms, slowest " + String(st.gmMaxMs) + " ms)\n";
+  t += "Polls: " + String(st.guCalls) + ", slow (>5 s): " + String(st.guSlow) + ", slowest " + String(st.guMaxMs) + " ms\n";
+  t += "Messages in: " + String(st.rxMsgs) + ", out: " + String(st.txMsgs) + ", failed: " + String(st.txFail) + "\n";
+  t += "Silent >120 s: " + String(st.gaps) + " times, longest silence " + String(st.maxGapMs / 1000) + " s\n";
+  t += "Last OK: " + String((long)(millis() - lastTelegramOk) / 1000) + " s ago\n";
+  t += "\nJar\n";
+  t += "Pulses shown: " + String(st.pulses) + ", jar presses: " + String(st.presses) + "\n";
+  t += "Free heap: " + String(ESP.getFreeHeap()) + " B (lowest " + String(ESP.getMinFreeHeap()) + ")\n";
+  t += "Stack free: net " + String(netStackFree) + " B, loop " + String(lastInfo.loopStackFree) + " B";
+  return t;
+}
+
 String panelButton(const String& label, const String& data) {
   return "{\"text\":\"" + label + "\",\"callback_data\":\"" + data + "\"}";
 }
@@ -519,7 +588,7 @@ String panelJson() {
   j += ",[" + panelButton("Pulse", "p:1");
   if (dblFlag) j += "," + panelButton("Pulse 2", "p:2");
   j += "],[" + panelButton("Status", "s:status") + "," + panelButton("Settings", "s:settings") +
-       "," + panelButton("Log", "s:log") + "]]";
+       "," + panelButton("Log", "s:log") + "," + panelButton("Stats", "s:stats") + "]]";
   return j;
 }
 
@@ -580,6 +649,8 @@ void handleMessage(UniversalTelegramBot& bot, int i) {
       bot.sendMessage(CHAT_ID, statusText(), "");
     } else if (text == "s:settings") {
       bot.sendMessage(CHAT_ID, "Settings page (open on the jar's WiFi):\n" + settingsLink(), "");
+    } else if (text == "s:stats") {
+      bot.sendMessage(CHAT_ID, statsText(), "");
     } else if (text == "s:log") {
       bot.sendMessage(CHAT_ID, logTail(3500), "");
     }
@@ -646,7 +717,7 @@ void handleMessage(UniversalTelegramBot& bot, int i) {
       "/pulse red  (any color: name, #hex, or r g b)\n"
       "/doubleclick enable | disable\n"
       "/pulse2 [color]  (when double click is on)\n"
-      "/menu  /settings  /status  /log  /clearlog");
+      "/menu  /settings  /status  /stats  /log  /clearlog");
     sendPanel(bot);
   } else if (cmd == "log") {
     bot.sendMessage(CHAT_ID, logTail(3500), "");
@@ -658,6 +729,8 @@ void handleMessage(UniversalTelegramBot& bot, int i) {
     bot.sendMessage(CHAT_ID, "Settings page (open on the jar's WiFi):\n" + settingsLink(), "");
   } else if (cmd == "status") {
     bot.sendMessage(CHAT_ID, statusText(), "");
+  } else if (cmd == "stats") {
+    bot.sendMessage(CHAT_ID, statsText(), "");
   }
 }
 
@@ -706,13 +779,24 @@ void networkTask(void* param) {
 
     OutMsg m;
     while (xQueueReceive(outQueue, &m, 0) == pdTRUE) {
-      bot.sendMessage(CHAT_ID, String(m.text), "");
+      unsigned long t0 = millis();
+      bool sent = bot.sendMessage(CHAT_ID, String(m.text), "");
+      uint32_t dt = millis() - t0;
+      st.txMsgs++;
+      if (!sent) { st.txFail++; netEvent("send failed", dt); }
+      else if (dt > 5000) netEvent("send slow", dt);
     }
 
     if (millis() - lastPoll >= POLL_MS) {
       lastPoll = millis();
+      unsigned long t0 = millis();
       int n = bot.getUpdates(bot.last_message_received + 1);
+      uint32_t dt = millis() - t0;
+      st.guCalls++;
+      if (dt > st.guMaxMs) st.guMaxMs = dt;
+      if (dt > 5000) { st.guSlow++; netEvent("poll slow", dt); }
       while (n) {
+        st.rxMsgs += n;
         for (int i = 0; i < n; i++) {
           handleMessage(bot, i);
         }
@@ -722,9 +806,23 @@ void networkTask(void* param) {
 
     if (millis() - lastHealth >= 30000) {
       lastHealth = millis();
-      if (bot.getMe()) {
+      unsigned long t0 = millis();
+      bool ok = bot.getMe();
+      uint32_t dt = millis() - t0;
+      st.gmLastMs = dt;
+      if (dt > st.gmMaxMs) st.gmMaxMs = dt;
+      if (ok) {
+        st.gmOk++;
         lastTelegramOk = millis();
+      } else {
+        st.gmFail++;
+        netEvent("health check failed", dt);
       }
+      int rs = WiFi.RSSI();
+      if (st.rssiN == 0 || rs < st.rssiMin) st.rssiMin = rs;
+      if (st.rssiN == 0 || rs > st.rssiMax) st.rssiMax = rs;
+      st.rssiSum += rs;
+      st.rssiN++;
     }
 
     vTaskDelay(50 / portTICK_PERIOD_MS);
@@ -1040,11 +1138,14 @@ void startPulse(unsigned long now, uint8_t kind, uint32_t rgb) {
   activeKind = kind;
   pulsePending = false;
   Serial.println(kind == 2 ? "Second pulse started" : "Pulse started");
+  st.pulses++;
   logLine(kind == 2 ? "second pulse started" : "pulse started");
 }
 
 // She pressed the jar: `second` is true for a double click.
 void handlePress(unsigned long now, bool second) {
+  st.presses++;
+  logLine(String(second ? "double press" : "press") + (state == ST_PULSING ? " (answered pulse)" : ""));
   if (state == ST_PULSING) {
     char buf[80];
     unsigned long mins = (now - stateStart) / 60000UL;
@@ -1092,6 +1193,8 @@ void setup() {
   lastInfo.stage = 0;
   lastInfo.magic = CRASH_MAGIC;
   loadSettings();
+  bootCount = prefs.getUInt("boots", 0) + 1;
+  prefs.putUInt("boots", bootCount);
   dblFlag = cfg.dblOn;
   {
     uint8_t pk = prefs.getUChar("pk", 0);
@@ -1115,6 +1218,15 @@ void setup() {
   showColor(0, 40, 255, 0.15);
 
   WiFi.mode(WIFI_STA);
+  WiFi.onEvent([](arduino_event_id_t ev, arduino_event_info_t info) {
+    if (ev == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
+      st.wifiDisc++;
+      st.wifiLastReason = info.wifi_sta_disconnected.reason;
+      st.wifiLastDiscAt = millis();
+    } else if (ev == ARDUINO_EVENT_WIFI_STA_GOT_IP) {
+      st.wifiConn++;
+    }
+  });
   applyTimezone();
   wm.setConfigPortalBlocking(false);
   wm.setConnectTimeout(20);
@@ -1125,7 +1237,7 @@ void setup() {
     Serial.println("No WiFi yet: setup portal is open");
   }
 
-  logLine(String("boot: ") + resetName() + " [" + BUILD_TAG + "], heap " + String(ESP.getFreeHeap()) +
+  logLine(String("boot #") + String(bootCount) + ": " + resetName() + " [" + BUILD_TAG + "], heap " + String(ESP.getFreeHeap()) +
           prevInfoText());
   netBeat = millis();
   xTaskCreatePinnedToCore(networkTask, "net", 16384, NULL, 1, NULL, 0);
@@ -1192,7 +1304,8 @@ void loop() {
       lastSample = now;
       logLine("ok heap " + String(lastInfo.freeHeap) + " min " + String(lastInfo.minHeap) +
               " netstack " + String(netStackFree) + " loopstack " + String(lastInfo.loopStackFree) +
-              " rssi " + String(lastInfo.rssi));
+              " rssi " + String(lastInfo.rssi) + " tg " + String(st.gmOk) + "/" + String(st.gmFail) +
+              " wifi drops " + String(st.wifiDisc));
     }
 
     bool idle = (state == ST_IDLE && !pulsePending);
@@ -1323,20 +1436,43 @@ void loop() {
     return;
   }
 
+  // Verbose logging (always on, also at night): what the network side saw.
+  {
+    static uint32_t seenDisc = 0, seenConn = 0, seenEv = 0;
+    static bool tgGapLogged = false;
+    if (st.wifiDisc != seenDisc) {
+      seenDisc = st.wifiDisc;
+      logLine("wifi dropped: reason " + String(st.wifiLastReason) + " (" + wifiReasonName(st.wifiLastReason) +
+              "), rssi before " + String(lastInfo.rssi) + ", drops " + String(seenDisc));
+    }
+    if (st.wifiConn != seenConn) {
+      seenConn = st.wifiConn;
+      logLine("wifi connected, rssi " + String(WiFi.RSSI()) + ", ch " + String(WiFi.channel()) +
+              ", connects " + String(seenConn));
+    }
+    if (st.evSeq != seenEv) {
+      seenEv = st.evSeq;
+      logLine(String("telegram: ") + st.evWhat + " (" + String(st.evMs) + " ms), rssi " + String(WiFi.RSSI()) +
+              ", heap " + String(ESP.getFreeHeap()));
+    }
+    long gap = (long)(now - lastTelegramOk);
+    if (wifiUp && gap > 0 && (unsigned long)gap > st.maxGapMs) st.maxGapMs = gap;
+    if (wifiUp && gap > 120000L && !tgGapLogged) {
+      tgGapLogged = true;
+      st.gaps++;
+      logLine("telegram quiet >120 s (rssi " + String(WiFi.RSSI()) + ", checks ok " + String(st.gmOk) +
+              " fail " + String(st.gmFail) + ")");
+    } else if (gap < 40000L && tgGapLogged) {
+      tgGapLogged = false;
+      logLine("telegram back (longest silence " + String(st.maxGapMs / 1000) + " s)");
+    }
+  }
+
   // Priority 3: fault lights (never while dark).
   if (!prevDark) {
     bool noWifi = (wifiDownSince != 0) && (now - wifiDownSince > FAULT_AFTER_MS);
     long tgAgeMs = (long)(now - lastTelegramOk);
     bool noTelegram = TG_FAULT_LIGHT && wifiUp && (tgAgeMs > (long)FAULT_TG_AFTER_MS);
-    // Log hiccups so /log shows how often Telegram goes quiet, even when no light is shown.
-    static bool tgGapLogged = false;
-    if (wifiUp && tgAgeMs > 120000L && !tgGapLogged) {
-      tgGapLogged = true;
-      logLine("telegram quiet >120 s (rssi " + String(WiFi.RSSI()) + ")");
-    } else if (tgAgeMs < 40000L && tgGapLogged) {
-      tgGapLogged = false;
-      logLine("telegram back");
-    }
     if (noWifi) {
       bool on = ((now / 1000) % 2) == 0;
       showColor(255, 0, 0, on ? FAULT_LEVEL : 0);
