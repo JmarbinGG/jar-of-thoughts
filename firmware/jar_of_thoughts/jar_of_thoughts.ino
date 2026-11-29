@@ -113,7 +113,8 @@ const int MAX_BRIGHTNESS = 100;          // hard cap, 0-255. Never exceeded.
 const float BREATH_SECONDS           = 4.0;
 // (pulse timeout is now a setting on her page, see TIMEOUT_MIN below)
 const unsigned long POLL_MS          = 2500;
-const unsigned long FAULT_AFTER_MS   = 120000;
+const unsigned long FAULT_AFTER_MS   = 120000;   // WiFi down this long -> slow red blink
+const unsigned long FAULT_TG_AFTER_MS = 600000;  // Telegram silent this long -> fast red blink (short hiccups are normal)
 const float FAULT_LEVEL              = 0.15;
 
 const unsigned long HOLD_SHOW_MS  = 3000;
@@ -123,7 +124,7 @@ const unsigned long DOUBLE_MS     = 400;
 const unsigned long NET_STALL_MS  = 240000UL;
 const int RESTART_HOUR            = 4;
 
-const char* BUILD_TAG = "s5-r8";   // shown in the boot log and /status so you can tell which build is running
+const char* BUILD_TAG = "s5-r9";   // shown in the boot log and /status so you can tell which build is running
 const bool NIGHTLY_RESTART = false; // heap is stable, so the 4 AM restart is off
 const char* DEFAULT_MSG1 = "She pressed the jar";
 const char* DEFAULT_MSG2 = "She double clicked the jar";
@@ -1324,7 +1325,17 @@ void loop() {
   // Priority 3: fault lights (never while dark).
   if (!prevDark) {
     bool noWifi = (wifiDownSince != 0) && (now - wifiDownSince > FAULT_AFTER_MS);
-    bool noTelegram = wifiUp && ((long)(now - lastTelegramOk) > (long)FAULT_AFTER_MS);
+    long tgAgeMs = (long)(now - lastTelegramOk);
+    bool noTelegram = wifiUp && (tgAgeMs > (long)FAULT_TG_AFTER_MS);
+    // Log hiccups so /log shows how often Telegram goes quiet, even when no light is shown.
+    static bool tgGapLogged = false;
+    if (wifiUp && tgAgeMs > 120000L && !tgGapLogged) {
+      tgGapLogged = true;
+      logLine("telegram quiet >120 s (rssi " + String(WiFi.RSSI()) + ")");
+    } else if (tgAgeMs < 40000L && tgGapLogged) {
+      tgGapLogged = false;
+      logLine("telegram back");
+    }
     if (noWifi) {
       bool on = ((now / 1000) % 2) == 0;
       showColor(255, 0, 0, on ? FAULT_LEVEL : 0);
